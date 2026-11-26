@@ -4794,6 +4794,61 @@ def process_product(input_name: str, brand_map: dict, all_variants: set, all_sub
             _OCR_NORMALIZATION_CACHE.reset(cache_token)
 
 
+def _dapagza_combo_candidate(items, raw_input_name, detected_sub_variants, forms):
+    strength = "10/1000"
+    if detected_sub_variants - {"PLAIN"} != {strength} or forms - {"TABLET"}:
+        return None
+    request = re.fullmatch(r"DAPAGZA[\s-]+M[\s-]*10\s*/\s*1000(?![\d./])(.*)",
+                           raw_input_name.strip(), re.I)
+    if not request:
+        return None
+
+    exact = [it for it in items if it["variant"] == "M" and it["sub_variant"] == strength]
+    if len(exact) != 1 or any(product_contains_combination(it["product"], strength) for it in items):
+        return None
+    item = exact[0]
+    # Keep the separator before the pack. The shared literal matcher removes it.
+    pack = re.fullmatch(r"DAPAGZA\s+M\s*10\s*/\s*1000\s+1\s*X\s*([1-9]\d*)\s*T",
+                        item["product"], re.I)
+    if not pack or parse_pack_size_value(item.get("pack_size")) != int(pack[1]):
+        return None
+    pack_token = rf"(?:1\s*[X*×]\s*)?{pack[1]}(?:\s*[ST]\b)?(?![\d.])"
+    if not re.fullmatch(rf"\s*(?:MG\b)?(?:[\s-]|{pack_token})*", request[1], re.I):
+        return None
+    return item
+
+
+def _metpure_h50_tablet(pre_form_items, form_items, raw_input_name):
+    text = " ".join(raw_input_name.upper().split()).strip(" -")
+    text = re.sub(r"(?<!\d)[.,]|[.,](?!\d)", " ", text)
+    tablet = r"(?<![A-Z])(?:TABLETS?|TABELTS?|TABLETSNU|TABD|TABS?|TA)(?![A-Z])"
+    request = re.fullmatch(r"METPURE[\s-]+H([^0-9]*)50(?![\d./])(.*)", text)
+    if not request or re.sub(tablet, " ", request[1]).strip(" -"):
+        return None
+
+    tail = request[2].strip()
+    dose_unit = re.match(r"MG\b", tail)
+    if dose_unit:
+        tail = tail[dose_unit.end():]
+    tail = re.sub(tablet, " ", tail)
+    tail = re.sub(r"\b(?:PACK\s+OF|PCS?|1\s*STRIP)\b", " ", tail)
+    pack = r"(?:1\s*[X*×]\s*)?([1-9]\d{0,2})(?:\s*[ST])?(?![\d.])"
+    counts = set(re.findall(pack, tail))
+    if len(counts) > 1 or re.sub(pack, "", tail).strip(" -"):
+        return None
+    # "H TAB 50" alone could describe a pack. Require a dose unit or a separate count.
+    if re.search(tablet, request[1]) and not (dose_unit or counts):
+        return None
+
+    exact = [it for it in pre_form_items if it["variant"] == "H" and it["sub_variant"] == "50"]
+    if len(exact) != 1 or exact[0] in form_items:
+        return None
+    item = exact[0]
+    if " ".join(item["product"].upper().split()) == "METPURE H 50 TABELTS":
+        return item
+    return None
+
+
 def _mixed_combo_fallback(items, strength, detected_sub_variants):
     """Identify the failing two-to-three fallback without changing its successful paths."""
     return (
@@ -4982,11 +5037,15 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
             if not items:
                 return make_result("NO_CLEAR_MATCH", "", status="VARIANT_NOT_IN_MASTER",
                                    confidence="NONE")
-    if brand in {"EMSITA", "EMILDAP"}:
+    if brand in {"EMSITA", "EMILDAP", "METPURE"}:
         pre_form_items = items
     items = prioritize_by_dosage_form(items, _input_forms, verbose=verbose)
     if brand == "EMSITA":
         form_filtered_items = items
+    elif brand == "METPURE" and _input_forms == {"TABLET"}:
+        h50_tablet = _metpure_h50_tablet(pre_form_items, items, raw_input_name)
+        if h50_tablet is not None:
+            items = [h50_tablet]
 
     # Step 1.5: Compound token pre-filter
     compound_tokens = extract_brand_suffix_tokens(input_name, brand)
@@ -5103,16 +5162,23 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
         input_name, brand, available_sub_variants, available_variants,
         compound_token_digits=compound_token_digits, verbose=verbose)
     if brand == "EMSITA" and _input_forms == {"TABLET"} and "M" not in available_variants:
-        request = re.fullmatch(r"(?:EMSITA|EMISTA)[\s-]+M[\s-]+(50\s*/\s*(?:500|1000))(?![\d./])(.*)",
+        request = re.fullmatch(r"(?:EMSITA|EMISTA)[\s-]+M([\s-]*)(50\s*/\s*(?:500|1000))(?![\d./])(.*)",
                                normalize_ocr_numeric_noise(raw_input_name))
-        if request:
-            strength = request[1].replace(" ", "")
+        if request and (request[1] or re.match(r"(?:EMSITA|EMISTA)[\s-]+M50\s*/\s*(?:500|1000)(?![\d./])",
+                                               raw_input_name.strip(), re.I)):
+            strength = request[2].replace(" ", "")
             if _mixed_combo_fallback(items, strength, detected_sub_variants):
-                recovered = _emsita_m_tablet(pre_form_items, strength, request[2])
-                if len(recovered) != 1 or recovered[0] in form_filtered_items:
+                tail = request[3]
+                if not request[1]:
+                    # Feed verified glued-M pack spellings into the existing pack proof.
+                    tail = re.sub(r"(\d\s*(?:TABLETS?|TABS?)?)\s+PCS?$", r"\1", tail)
+                    tail = re.sub(r"(?<=\d)\s+(?=[ST]\b)", "", tail)
+                recovered = _emsita_m_tablet(pre_form_items, strength, tail)
+                if len(recovered) == 1 and recovered[0] not in form_filtered_items:
+                    items = brand_scope_items = recovered
+                    detected_variants = {"M"}
+                elif request[1]:
                     return make_result("NO_CLEAR_MATCH", "", status="NO_CANDIDATES", confidence="NONE")
-                items = brand_scope_items = recovered
-                detected_variants = {"M"}
     elif brand == "EMILDAP" and re.fullmatch(r"EMILDAP[\s-]+S[\s-]+10\s*/\s*10",
                                             normalize_ocr_numeric_noise(raw_input_name)):
         if (_mixed_combo_fallback(items, "10/10", detected_sub_variants)
@@ -5121,8 +5187,13 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
                             for it in pre_form_items)):
             return make_result("NO_CLEAR_MATCH", "", status="NO_CANDIDATES", confidence="NONE")
     _before_sv = items
-    items = filter_items_by_sub_variant(items, detected_sub_variants, input_name,
-                                         reference_items=brand_scope_items, verbose=verbose)
+    dapagza_item = (_dapagza_combo_candidate(items, raw_input_name, detected_sub_variants, _input_forms)
+                    if brand == "DAPAGZA" else None)
+    if dapagza_item is not None:
+        items = [dapagza_item]
+    else:
+        items = filter_items_by_sub_variant(items, detected_sub_variants, input_name,
+                                             reference_items=brand_scope_items, verbose=verbose)
     if _input_forms and items and not _form_compatible(items, _input_forms):
         _pool = _form_compatible(_before_sv, _input_forms)
         if _pool:

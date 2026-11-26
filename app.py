@@ -5,8 +5,8 @@ Single-command production pipeline for pharma product mapping.
 Usage:
     python app.py
 
-Input:  mapping.xlsx (sheet with PRODUCT_NAME column)
-Output: mapping.xlsx (updated in-place with two sheets:
+Input:  Mapping.xlsx (sheet with PRODUCT_NAME column)
+Output: Mapping.xlsx (updated in-place with two sheets:
          - "mapping"      : PRODUCT_NAME, PRODUCT_CODE, MASTER_PRODUCT_NAME
          - "garbage_check": intermediate classification results)
 
@@ -28,7 +28,7 @@ from openpyxl import load_workbook, Workbook
 # ---------------------------------------------------------------------------
 # CONFIGURATION (overrideable via environment variables)
 # ---------------------------------------------------------------------------
-INPUT_XLSX = Path(os.environ.get("MAPPING_INPUT_XLSX", r"f:\Vintyaa\projects\Product Name Automation\mapping.xlsx"))
+INPUT_XLSX = Path(os.environ.get("MAPPING_INPUT_XLSX", r"f:\Vintyaa\projects\Product Name Automation\Mapping.xlsx"))
 MASTER_XLSX = Path(os.environ.get("MASTER_XLSX", r"f:\Vintyaa\projects\Product Name Automation\PRODUCT_MASTER1.xlsx"))
 BRANDS_TXT = Path(os.environ.get("BRANDS_TXT", r"f:\Vintyaa\projects\Product Name Automation\Brand Names.txt"))
 
@@ -194,11 +194,17 @@ def classify_single_product(name: str, brand_index, master_evidence, garbage_row
             local_match = None
             matched_brand_norm = ""
 
-    # AMARYL + SEMI
+    # SEMI AMARYL is absent from the master.
     if local_match and matched_brand_norm == "AMARYL":
         if gc.re.search(r"\bSEMI\b", name, gc.re.IGNORECASE):
-            local_match = None
-            matched_brand_norm = ""
+            return (
+                gc.UNAVAILABLE_BRAND_CODE,
+                "SEMI AMARYL",
+                local_match["matched_text"],
+                local_match["match_type"],
+                "",
+                "",
+            )
 
     # EMNU + MANUFACTURER
     if local_match and matched_brand_norm == "EMNU":

@@ -1482,16 +1482,18 @@ def main():
                 local_match = None
                 matched_brand_norm = ""
 
-        # Exception: AMARYL + SEMI is not a valid product (SEMI AMARYL does not exist
-        # in the master list) — invalidate so the row falls through to garbage/review.
+        # SEMI AMARYL is absent from the master.
         if local_match and matched_brand_norm == "AMARYL":
             if re.search(r"\bSEMI\b", str(name), re.IGNORECASE):
-                print(
-                    f"row {row}: {name!r} -> invalidated AMARYL match "
-                    f"(row contains SEMI — not in master)"
-                )
-                local_match = None
-                matched_brand_norm = ""
+                ws.cell(row=row, column=2, value=UNAVAILABLE_BRAND_CODE)
+                write_local_match(ws, row, {**local_match, "brand": "SEMI AMARYL"})
+                clear_garbage_match(ws, row)
+                unavailable_count += 1
+                print(f"row {row}: {name!r} -> {UNAVAILABLE_BRAND_CODE} "
+                      "(brand unavailable: SEMI AMARYL)")
+                if use_llm:
+                    llm_pending.append((row, name))
+                continue
 
         # Exception: EMNU + MANUFACTURER is a manufacturer/company header line, not a product.
         if local_match and matched_brand_norm == "EMNU":
