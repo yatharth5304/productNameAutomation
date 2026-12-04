@@ -1047,6 +1047,15 @@ def master_product_match(name, master_evidence, precomputed_spans=None):
     }
 
 
+# The approved spellings are accepted with the complete SKU description so
+# a fuzzy hit on the dosage word cannot override their brand evidence.
+BICIRULE_TABLET_EVIDENCE = re.compile(
+    r"(?P<brand>BICIRULE|BICIRCULE|BICIRILE|BICIRUL|BICIRULR|BICRULE|BIGIRULE|ICIRULE)"
+    r"\s+5\s*[/\\-]\s*10\s+TAB(?:LET)?S?\s+(?:1|10)\s*[X*×]\s*10(?:\s*T)?",
+    re.I,
+)
+
+
 def exact_product_match(name, brand_index, precomputed_spans=None):
     spans = precomputed_spans if precomputed_spans is not None else token_spans(name)
     if not spans:
@@ -1084,6 +1093,11 @@ def exact_product_match(name, brand_index, precomputed_spans=None):
                 "matched_text": match["text"],
                 "match_type": "exact",
             }
+    alias = BICIRULE_TABLET_EVIDENCE.fullmatch(str(name).strip())
+    if alias and alias["brand"].upper() != "BICIRULE":
+        canonical = next((brand for brand, key in brand_index if key == "BICIRULE"), None)
+        if canonical:
+            return {"brand": canonical, "matched_text": alias["brand"], "match_type": "exact-alias"}
     return None
 
 

@@ -82,6 +82,8 @@ from openpyxl import Workbook, load_workbook
 from rapidfuzz import fuzz, process
 from rapidfuzz.distance import Levenshtein, JaroWinkler
 
+from garbage_check import BICIRULE_TABLET_EVIDENCE
+
 warnings.filterwarnings("ignore")
 
 # ---- Reranker provider: Novita AI --------------------------------------------
@@ -4261,7 +4263,7 @@ def suggest_nearest_brands(input_name, brand_map, top_n=TOP_N_SUGGESTIONS):
         # Skip sub-token brands (input 'AVIL' must not recover to 'VIL').
         if is_substring_brand_reject(brand_query, brand):
             continue
-        brand_items = brand_map.get(brand, [])
+        brand_items = scope_skus_by_input_evidence(brand, brand_map.get(brand, []), input_name)
         best = choose_best_local_candidate(brand_items, input_name) if brand_items else None
         out.append({
             "brand": brand,
@@ -4778,6 +4780,43 @@ _AMARYL_MP_REQUEST = re.compile(
 _AMARYL_MP_VARIANT = re.compile(r"MP(?=$|[\W_]|\d)", re.IGNORECASE)
 
 
+# These descriptions identify the four packed SKUs. Loose OCR counts and
+# incompatible or missing strengths must stay on the existing selection path.
+_TABLET_LABEL = r"TAB(?:LET)?S?"
+_PACK_15 = r"1\s*[X*×]\s*15(?:\s*T)?"
+_SKU_EVIDENCE_RULES = {
+    "BICIRULE": ("421113242", BICIRULE_TABLET_EVIDENCE),
+    "VONATAF": (
+        "424442313",
+        re.compile(rf"VONATAF\s+{_TABLET_LABEL}\s+1\s*[X*×]\s*30(?:\s*T)?", re.I),
+    ),
+    "PANSA": (
+        "427770392",
+        re.compile(
+            rf"PANSA\s+(?:40\s*MG\s+{_TABLET_LABEL}|{_TABLET_LABEL}\s+40\s*MG)\s+{_PACK_15}",
+            re.I,
+        ),
+    ),
+    "RABIFAST": (
+        "427770155",
+        re.compile(
+            rf"RABIFAST\s+(?:20\s*MG\s+{_TABLET_LABEL}|{_TABLET_LABEL}\s+20\s*MG)\s+{_PACK_15}",
+            re.I,
+        ),
+    ),
+}
+
+
+def scope_skus_by_input_evidence(brand, items, raw_input, *, retry=False):
+    rule = _SKU_EVIDENCE_RULES.get(brand)
+    if rule is None:
+        return items
+    code, signature = rule
+    if not retry and signature.fullmatch(raw_input.strip()):
+        return items
+    return [item for item in items if item["product_code"] != code]
+
+
 def process_product(input_name: str, brand_map: dict, all_variants: set, all_sub_variants: set,
                     client, verbose=False, _lower_variant_retry=False, forced_brand: str = None,
                     auto_detect: bool = False, _celol_code: str = None, *, _brand_lookups=None) -> tuple:
@@ -4984,6 +5023,12 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
             if verbose:
                 print("\nNO_CLEAR_MATCH (AMARYL MP is absent from the master)")
             return make_result("NO_CLEAR_MATCH", "", status="VARIANT_NOT_IN_MASTER",
+                               confidence="NONE")
+
+    if brand in _SKU_EVIDENCE_RULES and items:
+        items = scope_skus_by_input_evidence(brand, items, raw_input_name, retry=_lower_variant_retry)
+        if not items:
+            return make_result("NO_CLEAR_MATCH", "", status="INSUFFICIENT_SKU_EVIDENCE",
                                confidence="NONE")
 
     items = scope_new_rebez_candidates(input_name, brand, items)
@@ -5397,6 +5442,9 @@ def suggest_local_match(input_name: str, brand_map: dict, verbose=False) -> tupl
     input_name = strip_parenthetical_noise(input_name)
     brand, items = find_best_brand_for_input(input_name, brand_map, verbose=verbose)
     if not brand or not items:
+        return "NO_CLEAR_MATCH", ""
+    items = scope_skus_by_input_evidence(brand, items, raw_input_name)
+    if not items:
         return "NO_CLEAR_MATCH", ""
     if brand == "CELOL":
         forms = detect_dosage_form_in_input(input_name)
