@@ -28,9 +28,9 @@ from openpyxl import load_workbook, Workbook
 # ---------------------------------------------------------------------------
 # CONFIGURATION (overrideable via environment variables)
 # ---------------------------------------------------------------------------
-INPUT_XLSX = Path(os.environ.get("MAPPING_INPUT_XLSX", r"f:\Vintyaa\projects\Product Name Automation\Mapping.xlsx"))
-MASTER_XLSX = Path(os.environ.get("MASTER_XLSX", r"f:\Vintyaa\projects\Product Name Automation\PRODUCT_MASTER1.xlsx"))
-BRANDS_TXT = Path(os.environ.get("BRANDS_TXT", r"f:\Vintyaa\projects\Product Name Automation\Brand Names.txt"))
+INPUT_XLSX = Path(os.environ.get("MAPPING_INPUT_XLSX", r".\Mapping.xlsx"))
+MASTER_XLSX = Path(os.environ.get("MASTER_XLSX", r".\PRODUCT_MASTER1.xlsx"))
+BRANDS_TXT = Path(os.environ.get("BRANDS_TXT", r".\Brand Names.txt"))
 
 # Required for mapping.py import (even in local mode)
 os.environ.setdefault("NOVITA_API_KEY", "dummy_local_mode")
