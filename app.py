@@ -241,6 +241,11 @@ def classify_single_product(name: str, brand_index, master_evidence, garbage_row
             local_match["brand"] = "S-NUMLO"
             matched_brand_norm = "S-NUMLO"
 
+    if not local_match:
+        local_match = gc.recover_scoped_glued_product(name, master_evidence, initial_match_brand_norm)
+        if local_match:
+            matched_brand_norm = gc.normalize_text(local_match["brand"])
+
     # Master match fallback for invalidated NEW
     if not local_match and initial_match_brand_norm in ("", "NEW"):
         master_match = gc.master_product_match(name, master_evidence, precomputed_spans=spans)

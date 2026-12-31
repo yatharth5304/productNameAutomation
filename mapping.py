@@ -82,7 +82,10 @@ from openpyxl import Workbook, load_workbook
 from rapidfuzz import fuzz, process
 from rapidfuzz.distance import Levenshtein, JaroWinkler
 
-from garbage_check import BICIRULE_TABLET_EVIDENCE
+from garbage_check import (
+    BEVON_ULTRA_CODE, BICIRULE_TABLET_EVIDENCE, LOBETRON_M_CODES,
+    scoped_glued_product, select_product_worksheet,
+)
 
 warnings.filterwarnings("ignore")
 
@@ -1375,7 +1378,9 @@ def extract_pack_size_from_input(s: str) -> str:
 # DATA LOADING
 # =========================
 def load_master(path: str) -> pd.DataFrame:
-    df = pd.read_excel(path, engine="openpyxl")
+    with pd.ExcelFile(path, engine="openpyxl") as workbook:
+        product_sheet = select_product_worksheet(workbook.book, path)
+        df = workbook.parse(sheet_name=product_sheet.title)
     for required in (PRODUCT_COL, BRAND_COL):
         if required not in df.columns:
             raise ValueError(f"Missing column '{required}'. Found: {list(df.columns)}")
@@ -1717,6 +1722,8 @@ def _variant_subvariant_tokens(brand_map: dict) -> tuple:
     var, subvar = set(), set()
     for items in brand_map.values():
         for it in items:
+            if it.get("product_code") == BEVON_ULTRA_CODE:
+                continue  # The explicit BEVON cue does not extend global OCR splitting.
             for t in re.findall(r'[A-Z]{2,}', str(it.get("variant", "")).upper()):
                 var.add(t)
             for t in re.findall(r'[A-Z]{2,}', str(it.get("sub_variant", "")).upper()):
@@ -4817,6 +4824,42 @@ def scope_skus_by_input_evidence(brand, items, raw_input, *, retry=False):
     return [item for item in items if item["product_code"] != code]
 
 
+_MONTHLY_BRANDS = frozenset({"BEVON", "LOBETRON", "MAHANAC"})
+_MAHANAC_55_GM = "423331475"
+_LOBETRON_M_SKUS = frozenset(LOBETRON_M_CODES.values())
+_MONTHLY_TABLET_FORM = r"(?:TAB(?:LET)?S?|TA)"
+_DOSE_NUMBER = r"\d+(?:\.\d+)?"
+_LOBETRON_TABLET = re.compile(
+    r"LOBETRON\s+M(?=$|[\s-]|\d)[ -]*"
+    rf"(?:(?P<leading>{_DOSE_NUMBER})\s*(?:MG)?(?=$|\s|TA)\s*)?"
+    rf"(?:{_MONTHLY_TABLET_FORM}\s*(?:(?P<after_form>{_DOSE_NUMBER})\s*MG\s*)?)?"
+    r"(?:\d+\s*[X*×]\s*\d+\s*[TS]?|\d+\s*[TS]|PACK\s+(?:OF\s+)?\d+)?\s*"
+)
+_ULTRA_CUE = re.compile(r"\bULTRA\b")
+_SPRAY_CUE = re.compile(r"\bSPRAY\b")
+
+
+def scope_monthly_product_candidates(brand, items, raw_name, cleaned_name):
+    """Apply evidence only to the approved codes before the first narrowing filter."""
+    if brand == "BEVON":
+        if not _ULTRA_CUE.search(cleaned_name.upper()):
+            items = [item for item in items if item["product_code"] != BEVON_ULTRA_CODE]
+    elif brand == "MAHANAC":
+        if not _SPRAY_CUE.search(raw_name.upper()):
+            items = [item for item in items if item["product_code"] != _MAHANAC_55_GM]
+    elif brand == "LOBETRON":
+        text = " ".join(re.sub(r"[-.](?!\d)", " ", cleaned_name.upper()).split())
+        match = _LOBETRON_TABLET.fullmatch(text)
+        if match and not (match["leading"] and match["after_form"]):
+            stated = float(match["leading"] or match["after_form"] or 0)
+            preferred = LOBETRON_M_CODES[1000 if stated >= 1000 else 500]
+            selected = [item for item in items if item["product_code"] == preferred]
+            if selected:
+                return selected
+        items = [item for item in items if item["product_code"] not in _LOBETRON_M_SKUS]
+    return items
+
+
 def process_product(input_name: str, brand_map: dict, all_variants: set, all_sub_variants: set,
                     client, verbose=False, _lower_variant_retry=False, forced_brand: str = None,
                     auto_detect: bool = False, _celol_code: str = None, *, _brand_lookups=None) -> tuple:
@@ -4928,6 +4971,10 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
 
     # Preprocessing
     raw_input_name = input_name
+    if forced_brand in ("BEVON", "LOBETRON") or auto_detect:
+        alias = scoped_glued_product(input_name)
+        if alias and (not forced_brand or forced_brand == alias[0]):
+            input_name = alias[2]
     input_name = clean_duplicate_words(input_name)
     forced_brand_variant_tags = get_brand_variant_tags(brand_map, forced_brand) if forced_brand else None
     input_name = strip_parenthetical_noise(input_name, forced_brand_variant_tags)      # FIX 2
@@ -5030,6 +5077,9 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
         if not items:
             return make_result("NO_CLEAR_MATCH", "", status="INSUFFICIENT_SKU_EVIDENCE",
                                confidence="NONE")
+
+    if brand in _MONTHLY_BRANDS:
+        items = scope_monthly_product_candidates(brand, items, raw_input_name, input_name)
 
     items = scope_new_rebez_candidates(input_name, brand, items)
     items = scope_new_orle_conflicting_strengths(input_name, brand, items)
@@ -5438,12 +5488,17 @@ def _process_product(input_name: str, brand_map: dict, all_variants: set, all_su
 
 def suggest_local_match(input_name: str, brand_map: dict, verbose=False) -> tuple:
     raw_input_name = input_name
+    alias = scoped_glued_product(input_name)
+    if alias and any(item["product_code"] == alias[1] for item in brand_map.get(alias[0], ())):
+        input_name = alias[2]
     input_name = clean_duplicate_words(input_name)
     input_name = strip_parenthetical_noise(input_name)
     brand, items = find_best_brand_for_input(input_name, brand_map, verbose=verbose)
     if not brand or not items:
         return "NO_CLEAR_MATCH", ""
     items = scope_skus_by_input_evidence(brand, items, raw_input_name)
+    if brand in _MONTHLY_BRANDS:
+        items = scope_monthly_product_candidates(brand, items, raw_input_name, input_name)
     if not items:
         return "NO_CLEAR_MATCH", ""
     if brand == "CELOL":

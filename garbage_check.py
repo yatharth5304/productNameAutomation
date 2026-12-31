@@ -784,6 +784,60 @@ def build_brand_index(brands):
     return index
 
 
+PRODUCT_WORKSHEET_HEADERS = frozenset({"BRAND_NAME", "VARIANT", "SUB_VARIANT", "product_name"})
+BEVON_ULTRA_CODE = "423331853"
+LOBETRON_M_CODES = {500: "423331803", 1000: "423331804"}
+_SCOPED_MASTER_CODES = {
+    "BEVON": {BEVON_ULTRA_CODE},
+    "LOBETRON": set(LOBETRON_M_CODES.values()),
+    "MAHANAC": {"423331475"},
+}
+_BEVON_GLUE = re.compile(r"BEVONULTRA\s+TAB(?:LET)?S?\s+(?:1\s*[X*×]\s*)?10\s*T?", re.I)
+_LOBETRON_GLUE = re.compile(
+    r"LOBETRONM\s*(500|1000)\s*(?:MG\s*)?TAB(?:LET)?S?\s*(?:(?:1\s*[X*×]\s*)?15\s*T?)?",
+    re.I,
+)
+
+
+def select_product_worksheet(workbook, path):
+    """Require one product sheet regardless of its position or active state."""
+    matches = []
+    for sheet in workbook.worksheets:
+        headers = next(sheet.iter_rows(max_row=1, values_only=True), ())
+        if PRODUCT_WORKSHEET_HEADERS.issubset(headers):
+            matches.append(sheet)
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError(f"{path} has ambiguous product worksheets: {', '.join(sheet.title for sheet in matches)}")
+    raise ValueError(f"{path} has no product worksheet with headers {sorted(PRODUCT_WORKSHEET_HEADERS)}")
+
+
+def scoped_glued_product(name):
+    """Recognize the audited glued spellings and return the canonical mapper input."""
+    text = name.strip()
+    head = text[:9].upper()
+    if head.startswith("BEVONULTR") and _BEVON_GLUE.fullmatch(text):
+        return "BEVON", BEVON_ULTRA_CODE, "BEVON ULTRA" + text[len("BEVONULTRA"):]
+    if head == "LOBETRONM" and (match := _LOBETRON_GLUE.fullmatch(text)):
+        return "LOBETRON", LOBETRON_M_CODES[int(match[1])], "LOBETRON M " + text[len("LOBETRONM"):].lstrip()
+    return None
+
+
+def recover_scoped_glued_product(name, master_evidence, initial_brand):
+    # A rejected TAMLET hit on TABLET must stay rejected. A full, catalog-backed
+    # glued product signature can be accepted independently of that match.
+    if initial_brand not in ("", "TAMLET"):
+        return None
+    alias = scoped_glued_product(name)
+    if alias:
+        brand, code, _ = alias
+        entry = master_evidence.get(brand, {})
+        if code in entry.get("scoped_codes", ()):
+            return {"brand": entry["brand"], "matched_text": name.split()[0], "match_type": "exact-alias"}
+    return None
+
+
 def build_master_product_evidence(brand_index, *, unavailable_brands=frozenset()):
     """Return the master-backed evidence needed for conservative OCR recovery.
 
@@ -802,15 +856,9 @@ def build_master_product_evidence(brand_index, *, unavailable_brands=frozenset()
 
     wb = load_workbook(PRODUCT_MASTER_FILE, read_only=True, data_only=True)
     try:
-        ws = wb.active
-        headers = [cell.value for cell in next(ws.iter_rows(max_row=1))]
+        ws = select_product_worksheet(wb, PRODUCT_MASTER_FILE)
+        headers = next(ws.iter_rows(max_row=1, values_only=True))
         columns = {header: i for i, header in enumerate(headers)}
-        required = {"BRAND_NAME", "VARIANT", "SUB_VARIANT", "product_name"}
-        missing = required - set(columns)
-        if missing:
-            raise ValueError(
-                f"{PRODUCT_MASTER_FILE} is missing required columns: {sorted(missing)}"
-            )
 
         code_column = columns.get("PRODUCT_CODE")
         for row in ws.iter_rows(min_row=2, values_only=True):
@@ -838,6 +886,15 @@ def build_master_product_evidence(brand_index, *, unavailable_brands=frozenset()
                     "products": [],
                 },
             )
+            # These SKUs have dedicated OCR rules. Keep their metadata out of
+            # generic typo recovery so the new rows cannot broaden that route.
+            scoped_codes = _SCOPED_MASTER_CODES.get(brand_norm)
+            if scoped_codes and code_column is not None:
+                code = str(row[code_column]).strip()
+                if code in scoped_codes:
+                    entry.setdefault("scoped_codes", set()).add(code)
+                    continue
+
             variant = str(row[columns["VARIANT"]] or "").strip()
             sub_variant = str(row[columns["SUB_VARIANT"]] or "").strip()
             variant_norm = normalize_text(variant)
@@ -1578,6 +1635,10 @@ def main():
         # If the ordinary brand hit was invalidated (most importantly a false
         # NEW match), allow a separate, verified master-product match to win.
         # Other invalidation exceptions remain protected by this narrow gate.
+        if not local_match:
+            local_match = recover_scoped_glued_product(name, master_evidence, initial_match_brand_norm)
+            if local_match:
+                matched_brand_norm = normalize_text(local_match["brand"])
         if not local_match and initial_match_brand_norm in ("", "NEW"):
             master_match = master_product_match(name, master_evidence, precomputed_spans=spans)
             if master_match:
